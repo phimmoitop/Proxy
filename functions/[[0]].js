@@ -1,4 +1,4 @@
-const ALLOWED_ROOT_DOMAIN = "ssplay.net";
+const ALLOWED_ROOT_DOMAIN = "ssplay.top";
 const HOST_RE = /^scontent-x([a-z0-9]{2})-fbcdn\.ssplay\.net$/i;
 const ID_RE = /^[a-z0-9]+$/i;
 
@@ -34,7 +34,7 @@ export async function onRequest(context) {
 
   if (!referer) {
     return Response.redirect(
-      "https://www.youtube.com/watch?v=Kq9_r9l8MpI",
+      "https://api-zophim.blogspot.com/",
       302
     );
   }
