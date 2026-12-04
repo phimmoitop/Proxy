@@ -3,40 +3,33 @@ const HOST_RE = /^scontent-x([a-z0-9]{2})-fbcdn\.ssplay\.net$/i;
 const ID_RE = /^[a-z0-9]+$/i;
 
 export async function onRequest(context) {
-  const { request } = context;
+  const { request, waitUntil } = context;
 
-  /* =========================
-     0. WORKER CACHE (EARLY RETURN)
-     ========================= */
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405 });
+  }
 
   const url = new URL(request.url);
 
-  // 🔑 CHỈNH DUY NHẤT: cache key chuẩn hoá theo URL
-  const cacheKey = new Request(url.toString(), {
-    method: "GET"
-  });
-
-  const cache = caches.default;
-  const cachedResponse = await cache.match(cacheKey);
-  if (cachedResponse) {
-    return cachedResponse;
-  }
-
   /* =========================
-     1. PARSE URL
+1. VALIDATE HOSTNAME
      ========================= */
 
+  const hostMatch = HOST_RE.exec(url.hostname);
+  if (!hostMatch) {
+    return new Response("Invalid host", { status: 403 });
+  }
+
+  const shardId = hostMatch[1];
+
   /* =========================
-     2. REFERER PROTECTION
+2. REFERER PROTECTION
      ========================= */
 
   const referer = request.headers.get("Referer");
 
   if (!referer) {
-    return Response.redirect(
-      "https://api-zophim.blogspot.com/",
-      302
-    );
+    return Response.redirect("https://api-zophim.blogspot.com/", 302);
   }
 
   let refererHost;
@@ -54,18 +47,7 @@ export async function onRequest(context) {
   }
 
   /* =========================
-     3. VALIDATE HOSTNAME
-     ========================= */
-
-  const hostMatch = HOST_RE.exec(url.hostname);
-  if (!hostMatch) {
-    return new Response("Invalid host", { status: 403 });
-  }
-
-  const shardId = hostMatch[1];
-
-  /* =========================
-     4. PATH
+3. PATH & ORIGIN MAPPING
      ========================= */
 
   const pathname = url.pathname.replace(/^\/+/, "");
@@ -76,84 +58,89 @@ export async function onRequest(context) {
   const lower = pathname.toLowerCase();
   let originUrl;
 
-  /* =========================
-     5. GLOBAL FILE
-     ========================= */
-
   if (lower === "index.html") {
-    originUrl =
-      `https://scontent-x${shardId}-fbcdn.pages.dev/index.html`;
-  }
-
-  /* =========================
-     6. PREVIEW M3U8
-     ========================= */
-
-  else if (lower.endsWith(".m3u8")) {
+    originUrl = `https://scontent-x${shardId}-fbcdn.pages.dev/index.html`;
+  } else if (lower.endsWith(".m3u8")) {
     const previewId = pathname.slice(0, -5);
-
     if (!ID_RE.test(previewId)) {
       return new Response("Invalid preview id", { status: 403 });
     }
-
-    originUrl =
-      `https://${previewId}.scontent-x${shardId}-fbcdn.pages.dev/${pathname}`;
-  }
-
-  /* =========================
-     7. PREVIEW PNG
-     ========================= */
-
-  else if (lower.endsWith(".png")) {
+    originUrl = `https://${previewId}.scontent-x${shardId}-fbcdn.pages.dev/${pathname}`;
+  } else if (lower.endsWith(".png")) {
     const dashIndex = pathname.indexOf("-");
     if (dashIndex === -1) {
       return new Response("Invalid image name", { status: 403 });
     }
-
     const previewId = pathname.slice(0, dashIndex);
-
     if (!ID_RE.test(previewId)) {
       return new Response("Invalid preview id", { status: 403 });
     }
-
-    originUrl =
-      `https://${previewId}.scontent-x${shardId}-fbcdn.pages.dev/${pathname}`;
-  }
-
-  /* =========================
-     8. BLOCK ALL OTHERS
-     ========================= */
-
-  else {
+    originUrl = `https://${previewId}.scontent-x${shardId}-fbcdn.pages.dev/${pathname}`;
+  } else {
     return new Response("File not allowed", { status: 403 });
   }
 
   /* =========================
-     9. FETCH ORIGIN (CACHE MISS)
+4. WORKER CACHE LOOKUP
      ========================= */
 
-  const originResponse = await fetch(originUrl);
+  const cacheKey = new Request(url.toString(), { method: "GET" });
+  const cache = caches.default;
 
-  if (!originResponse.ok) {
-    return new Response("File not found", {
-      status: originResponse.status
-    });
+  const cachedResponse = await cache.match(cacheKey);
+  if (cachedResponse) {
+    return request.method === "HEAD"
+      ? new Response(null, {
+          status: cachedResponse.status,
+          statusText: cachedResponse.statusText,
+          headers: cachedResponse.headers,
+        })
+      : cachedResponse;
   }
 
   /* =========================
-     10. RESPONSE + STORE CACHE
+5. FETCH ORIGIN & STORE CACHE
      ========================= */
 
-  const response = new Response(originResponse.body, originResponse);
+  const originResponse = await fetch(originUrl, {
+    method: "GET",
+    cf: {
+      cacheEverything: true,
+      cacheTtl: 31536000,
+    },
+  });
 
-  response.headers.set(
-    "Cache-Control",
-    "public, max-age=31536000, immutable"
-  );
-  response.headers.set("X-Content-Type-Options", "nosniff");
+  if (!originResponse.ok) {
+    return new Response("File not found", {
+      status: originResponse.status,
+    });
+  }
 
-  // 🔑 CHỈNH DUY NHẤT: put theo cacheKey
-  await cache.put(cacheKey, response.clone());
+  const headers = new Headers();
+  headers.set("Content-Type", originResponse.headers.get("Content-Type") || "application/octet-stream");
+  headers.set("Cache-Control", "public, max-age=31536000, immutable");
+  headers.set("X-Content-Type-Options", "nosniff");
 
-  return response;
+  const etag = originResponse.headers.get("ETag");
+  if (etag) {
+    headers.set("ETag", etag);
+  }
+
+  const responseForCache = new Response(originResponse.body, {
+    status: 200,
+    headers,
+  });
+
+  // Clone để vừa ghi cache nền vừa trả về client
+  const responseForClient = responseForCache.clone();
+  waitUntil(cache.put(cacheKey, responseForCache));
+
+  if (request.method === "HEAD") {
+    return new Response(null, {
+      status: 200,
+      headers,
+    });
+  }
+
+  return responseForClient;
 }
